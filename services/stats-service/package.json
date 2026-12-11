@@ -1,0 +1,16 @@
+{
+  "name": "stats-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Builds adoption analytics by consuming the Kafka event streams",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "express": "4.21.1",
+    "jsonwebtoken": "9.0.2",
+    "kafkajs": "2.2.4",
+    "redis": "4.7.0"
+  }
+}

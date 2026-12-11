@@ -1,0 +1,17 @@
+{
+  "name": "adoption-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Adoption applications workflow; publishes commands to RabbitMQ and facts to Kafka",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "amqplib": "0.10.4",
+    "express": "4.21.1",
+    "jsonwebtoken": "9.0.2",
+    "kafkajs": "2.2.4",
+    "pg": "8.13.1"
+  }
+}

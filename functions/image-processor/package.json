@@ -1,0 +1,10 @@
+{
+  "name": "image-processor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FaaS: resizes cat photos and generates thumbnails (AWS Lambda container image)",
+  "dependencies": {
+    "sharp": "0.33.5"
+  }
+}

@@ -1,149 +1,331 @@
-# Cat Adoption Platform
+# Tutorial: Micro Frontends with Module Federation: One Page, Four Independently Deployed Apps
 
-A cat adoption platform built from different kinds of services: secured REST microservices behind an
-nginx load balancer, a message broker (RabbitMQ), event streaming (Kafka), a serverless function (FaaS),
-real-time server-side notifications scaled with Redis, and a web app built as **micro frontends**.
-Everything runs in Docker.
+> Working example: the **Cat Adoption Platform**, `frontend/` (a `shell` host and three remotes)
+>
+> Repository: https://github.com/BogdanMitrea/micro-frontends-module-federation
+>
+> System overview, API and requirements coverage: [docs/system-overview.md](docs/system-overview.md) · C4/UML: [docs/architecture.md](docs/architecture.md)
 
-Adopters browse cats and apply to adopt them. Shelter staff list cats (photos are processed by a function)
-and approve or reject applications. Both see what happens **live**.
+## 1. The problem
 
-## Requirements coverage
+The backend of the Cat Adoption Platform is split into microservices. Each service has its own
+code, database and container, and can be deployed on its own. If the web app is one big
+single-page application, that independence stops at the browser. A change to the shelter
+dashboard means rebuilding and redeploying the whole UI, and a bug in one screen can break the
+whole page.
 
-| Requirement | Where |
-|---|---|
-| Secured REST API | JWT (HS256, `iss`/`aud`/`exp` checked) issued by [`auth-service`](services/auth-service/src/index.js), verified in **every** service with role checks ([`shared/lib.js`](services/shared/lib.js)); bcrypt passwords; nginx login rate limiting, security headers |
-| > 2 microservices | `auth`, `catalog`, `adoption`, `notification`, `stats` (+ the `image-processor` function) |
-| Load balancer | [nginx gateway](gateway/nginx.conf): `least_conn` across 2× `catalog-service`, round robin across 2× `notification-service`, DNS re-resolution for `--scale` |
-| Scalable WebSockets (Redis) | [`notification-service`](services/notification-service/src/index.js): 2 replicas, Redis pub/sub fan-out, no sticky sessions |
-| Message broker | RabbitMQ topic exchange `adoptions` → durable work queue with competing consumers + dead-letter queue |
-| Event streaming | Kafka (KRaft) topics `cat-events` and `adoption-events`, consumed by catalog, notification and stats (consumer groups, keyed partitions, idempotent consumers) |
-| FaaS | [`functions/image-processor`](functions/image-processor/index.mjs): AWS Lambda container image (sharp) run locally with the Lambda Runtime Interface Emulator |
-| Web app + server-side notifications | React shell with a WebSocket client, toasts, a notification bell and live-refreshing views |
-| Micro frontends | Module Federation: [`shell`](frontend/shell) host + [`browse-mfe`](frontend/browse-mfe), [`adoption-mfe`](frontend/adoption-mfe), [`shelter-mfe`](frontend/shelter-mfe), each built and deployed as its own container |
-| Containers | [`docker-compose.yml`](docker-compose.yml): 17 containers, healthchecks, replicas, volumes |
-| UML / C4 docs | [`docs/architecture.md`](docs/architecture.md): C4 context, container and component diagrams; UML sequence, state, deployment and data model diagrams |
+**Micro frontends** apply the microservice idea to the UI. The page is split along business
+features, and each part is built and deployed by its own team:
 
-## Architecture
-
-```
-                         ┌──────────────────────── nginx gateway :8080 ─────────────────────────┐
- Browser ──HTTP/WS──────▶│ /            /mfe/*        /api/*                         /ws          │
-                         └──┬────────────┬─────────────┬────────────────────────────────┬────────┘
-                    shell (host)   browse | adoption | shelter            notification ×2 ◀─▶ Redis pub/sub
-                                   (Module Federation remotes)                   ▲   ▲
-       ┌──────────────┬───────────────┬──────────────────┬────────────┐         │   │
-   auth-service  catalog ×2 ──invoke──▶ image-processor λ  adoption ──AMQP──▶ RabbitMQ
-       │          │    ▲                                   │  │                    │
-       └─ Postgres ┘    └─────── Kafka: cat-events, adoption-events ◀──┘           └─▶ (DLQ)
-       (db per service)                 │
-                                  stats-service ──▶ Redis (read model)
-```
-
-See [docs/architecture.md](docs/architecture.md) for the full C4 and UML diagrams.
-Tutorial: [Micro frontends with Module Federation](docs/tutorial-micro-frontends.md).
-
-## Run it
-
-Requirements: Docker with Compose v2 (Docker Desktop, Colima or similar) and ~6 GB RAM for the containers.
-
-```bash
-docker compose up -d --build
-```
-
-The first build takes a few minutes. Then open **http://localhost:8080**.
-
-| What | Where |
-|---|---|
-| Web app | http://localhost:8080 |
-| RabbitMQ management | http://localhost:15672 (`cats` / `cats`) |
-| Kafka UI (optional) | `docker compose --profile tools up -d kafka-ui` → http://localhost:8081 |
-
-**Accounts:** register any adopter account in the UI. A staff account is seeded from `SEED_STAFF_EMAIL` /
-`SEED_STAFF_PASSWORD` in `docker-compose.yml` (default `staff@shelter.cat` / `whiskers123`, for local development only).
-Override `JWT_SECRET` and `SEED_STAFF_PASSWORD` through an `.env` file for anything that isn't a local demo.
-
-### End-to-end test
-
-```bash
-node scripts/e2e.mjs
-```
-
-Needs Node 22+. It checks load balancing, 401/403 handling, the FaaS photo pipeline, RabbitMQ and Kafka flows,
-WebSocket delivery **across two different notification replicas**, the stats projection and rate limiting.
-
-## Demo script
-
-1. **Two browsers side by side.** Log in as staff in one and register an adopter in the other (use a private window).
-2. **Adopter** opens a cat and applies. The staff window shows a toast and the application appears without a refresh
-   (RabbitMQ → notification replica → Redis → the other replica → WebSocket).
-3. **Staff** approves. The adopter receives an "Application approved" notification. The cat becomes *Adopted* in the gallery
-   (Kafka `adoption.approved` → catalog → `cat.adopted` → broadcast).
-4. **Staff → Cats** lists a new cat with a photo. The photo is resized by the **image-processor function**, and every
-   connected browser receives a "New cat available" notification.
-5. **Staff → Insights** shows numbers computed only from the Kafka topics.
-6. **Load balancing:** the gallery shows "catalog served by replica …". Refresh and it changes. Or:
-   ```bash
-   for i in 1 2 3 4 5 6; do curl -s -o /dev/null -D - localhost:8080/api/cats/ | grep -i x-upstream; done
-   ```
-7. **Scale out:** `docker compose up -d --scale catalog-service=3 --scale notification-service=3`.
-8. **Resilience:** `docker compose stop shelter-mfe`. Only the dashboard shows an "unavailable" message; the rest of the app keeps working.
-   `docker compose stop image-processor`. Cats are still listed, without a photo and with a warning.
-
-## API (through the gateway)
-
-| Method & path | Auth | Description |
+| Part | Feature | Who uses it |
 |---|---|---|
-| `POST /api/auth/register` | public | Create an adopter account → `{ token, user }` |
-| `POST /api/auth/login` | public, rate limited | → `{ token, user }` |
-| `GET /api/auth/me` | any | Current user |
-| `GET /api/cats/?status=&breed=&sex=&q=` | public | List cats |
-| `GET /api/cats/breeds` | public | Distinct breeds |
-| `GET /api/cats/:id` | public | Cat details (emits `cat.viewed`) |
-| `GET /api/cats/:id/photo` · `/thumbnail` | public | WebP images |
-| `POST /api/cats/` | staff | List a cat (`image` = base64 data URL, optional) |
-| `PATCH /api/cats/:id` · `PUT /api/cats/:id/photo` · `DELETE /api/cats/:id` | staff | Manage cats |
-| `POST /api/adoptions/` | adopter | Apply `{ catId, message, homeType, hasOtherPets }` |
-| `GET /api/adoptions/mine` | any | My applications |
-| `DELETE /api/adoptions/:id` | owner | Withdraw a pending application |
-| `GET /api/adoptions/?status=` | staff | All applications |
-| `PATCH /api/adoptions/:id` | staff | `{ decision: approved\|rejected, note? }` |
-| `GET /api/notifications/history` | optional | Recent notifications |
-| `GET /api/stats/` | staff | Analytics from Kafka |
-| `WS /ws?token=<jwt>` | optional | Live notifications (guests get public broadcasts) |
+| `shell` (host) | layout, login, navigation, WebSocket notifications, toasts | everyone |
+| `browse-mfe` | cat gallery, filters, adoption form | visitors and adopters |
+| `adoption-mfe` | "My applications" | adopters |
+| `shelter-mfe` | cats, applications and insights for staff | shelter staff |
 
-## Project layout
+There are several ways to put micro frontends on one page:
+
+| Approach | How it works | Downside |
+|---|---|---|
+| iframes | Each part is a separate page in a frame | Poor layout, routing and accessibility; heavy |
+| Build-time packages | Each part is an npm package, the host bundles them | Not independent: every change needs a host rebuild |
+| Web Components | Each part is a custom element | Framework interop and shared dependencies are manual |
+| **Module Federation** | The host imports code from other apps **at runtime** | Needs a bundler plugin and a clear contract |
+
+This tutorial uses **Module Federation**, with Vite and `@originjs/vite-plugin-federation`.
+
+## 2. Architecture
 
 ```
-gateway/nginx.conf             API gateway + load balancer
-services/
-  shared/                      JWT, HTTP, Kafka and RabbitMQ helpers (copied into each image)
-  auth-service/                users, JWT
-  catalog-service/             cats, photos (via FaaS), Kafka producer/consumer
-  adoption-service/            applications, RabbitMQ + Kafka publisher
-  notification-service/        WebSockets, RabbitMQ + Kafka consumer, Redis fan-out
-  stats-service/               Kafka → Redis analytics projection
-functions/image-processor/     FaaS (AWS Lambda container image)
-frontend/
-  shell/                       host app (auth, layout, WebSocket, toasts)
-  browse-mfe/ adoption-mfe/ shelter-mfe/   remote micro frontends
-infra/postgres/init.sql        database per service
-docs/architecture.md           C4 + UML
-scripts/e2e.mjs                end-to-end test
+ Browser ──▶ nginx gateway :8080
+              │  /               ──▶ shell container        (index.html + host bundle)
+              │  /mfe/browse/    ──▶ browse-mfe container   (remoteEntry.js + chunks)
+              │  /mfe/adoption/  ──▶ adoption-mfe container
+              │  /mfe/shelter/   ──▶ shelter-mfe container
+              │  /api/*, /ws     ──▶ microservices
+
+ shell (in the browser)
+   import('browse/App')  ──▶ GET /mfe/browse/assets/remoteEntry.js ──▶ GET __federation_expose_App-<hash>.js
+   React, ReactDOM       ──▶ shared: loaded once, used by the shell and every remote
 ```
 
-## Developing a single micro frontend
+Each remote publishes a small file, `remoteEntry.js`. It is the remote's **contract**: it lists the
+modules the remote exposes and the dependencies it wants to share. The shell knows only the URL of
+each `remoteEntry.js`. It does not know which version is deployed there. Redeploying a remote
+changes what the shell loads the next time the page opens, with no shell rebuild.
 
-With the stack running:
+## 3. Step by step
+
+### 3.1 Expose a module from a remote
+
+[`frontend/browse-mfe/vite.config.js`](frontend/browse-mfe/vite.config.js):
+
+```js
+export default defineConfig({
+  base: '/mfe/browse/', // served by the gateway under this prefix
+  plugins: [
+    react(),
+    federation({
+      name: 'browse',
+      filename: 'remoteEntry.js',
+      exposes: { './App': './src/App.jsx' },
+      shared: ['react', 'react-dom'],
+    }),
+  ],
+  build: { target: 'esnext', modulePreload: false, cssCodeSplit: false },
+});
+```
+
+- `exposes` is the public API of the remote. Only `./App` is exposed. Everything else in the
+  remote is private.
+- `base` must match the path the gateway serves the remote under. The chunks are loaded relative
+  to `remoteEntry.js`, so a wrong `base` gives 404s for every chunk.
+- `shared` lists libraries that must exist only once on the page. Two copies of React break
+  hooks and context, so React and ReactDOM are shared.
+
+`npm run build` produces this (sizes from a real build):
+
+```
+dist/assets/remoteEntry.js                               1.22 kB
+dist/assets/__federation_fn_import-CQO5wiuc.js           4.96 kB
+dist/assets/__federation_shared_react-VHpF-8Ix.js        6.85 kB
+dist/assets/__federation_expose_App-DjFq01be.js         13.24 kB
+dist/assets/__federation_shared_react-dom-BEtsUZLn.js  133.97 kB
+```
+
+The remote's own code is only about 13 kB. The shared React chunks are not downloaded twice,
+because the shell already provides them.
+
+### 3.2 Consume the remotes in the host
+
+[`frontend/shell/vite.config.js`](frontend/shell/vite.config.js) maps a name to a URL:
+
+```js
+federation({
+  name: 'shell',
+  remotes: {
+    browse: '/mfe/browse/assets/remoteEntry.js',
+    adoption: '/mfe/adoption/assets/remoteEntry.js',
+    shelter: '/mfe/shelter/assets/remoteEntry.js',
+  },
+  shared: ['react', 'react-dom'],
+}),
+```
+
+[`frontend/shell/src/App.jsx`](frontend/shell/src/App.jsx) then imports them like any other
+module. `React.lazy` makes the import happen only when the route is opened:
+
+```js
+const BrowseApp = lazy(() => import('browse/App'));
+const AdoptionApp = lazy(() => import('adoption/App'));
+const ShelterApp = lazy(() => import('shelter/App'));
+
+const ROUTES = {
+  browse: { label: 'Find a cat', component: BrowseApp, owner: 'browse-mfe' },
+  applications: { label: 'My applications', component: AdoptionApp, owner: 'adoption-mfe', role: 'adopter' },
+  shelter: { label: 'Shelter dashboard', component: ShelterApp, owner: 'shelter-mfe', role: 'staff' },
+};
+```
+
+`import('browse/App')` is not resolved at build time. At runtime the plugin downloads
+`remoteEntry.js`, then the exposed chunk. A visitor never downloads the staff dashboard,
+because the `shelter` route is only shown to staff.
+
+### 3.3 Isolate failures with an error boundary
+
+A remote is a separate deployment, so it can be down. Without protection, a failed `import()`
+throws during render and React unmounts the whole page. The shell wraps every remote in an error
+boundary:
+
+```jsx
+class RemoteBoundary extends Component {
+  state = { error: null };
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="remote-error">
+          <h2>This section is currently unavailable</h2>
+          <p>The <code>{this.props.name}</code> micro frontend could not be loaded. ...</p>
+          <button className="btn" onClick={() => location.reload()}>Try again</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+<RemoteBoundary key={active} name={ROUTES[active].owner}>
+  <Suspense fallback={<div className="loading">Loading {ROUTES[active].owner}…</div>}>
+    <Active api={api} user={user} />
+  </Suspense>
+</RemoteBoundary>
+```
+
+`Suspense` shows a loading state while the chunk downloads. `RemoteBoundary` catches a failed
+load or a crash inside the remote. `key={active}` resets the boundary on navigation, so a broken
+dashboard does not keep the gallery broken. The header, login and notifications belong to the
+shell, so they keep working.
+
+### 3.4 Define a small contract between shell and remotes
+
+Micro frontends must not import each other's internals. Otherwise they are no longer independent.
+The platform uses two channels only:
+
+**Down (shell to remote): props.** Every remote's `App` receives the same two props: `api` (a
+`fetch` wrapper that adds the JWT and handles `401`) and `user`. Remotes never read the token
+themselves.
+
+**Up and sideways: DOM `CustomEvent`s on `window`.** They are framework-agnostic and need no
+shared library:
+
+| Event | Sent by | Handled by | Purpose |
+|---|---|---|---|
+| `cat:toast` | any remote | shell | show a toast |
+| `cat:navigate` | any remote | shell | change route, e.g. to `applications` after applying |
+| `cat:login-required` | `browse-mfe` | shell | open the login dialog |
+| `cat:notification` | shell | remotes | a server-side notification arrived |
+
+A remote sends an event with one line:
+
+```js
+const emit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
+emit('cat:navigate', { route: 'applications' });
+```
+
+Only the shell holds the WebSocket. It forwards each notification as a DOM event
+([`useNotifications.js`](frontend/shell/src/useNotifications.js)):
+
+```js
+window.dispatchEvent(new CustomEvent('cat:notification', { detail: msg.notification }));
+```
+
+and `adoption-mfe` refreshes when an adoption event arrives, without knowing about WebSockets:
+
+```js
+const onNotification = (e) => {
+  if (!e.detail.type.startsWith('adoption.')) return;
+  load();
+};
+window.addEventListener('cat:notification', onNotification);
+```
+
+### 3.5 Keep styles from colliding
+
+All parts share one document, so CSS leaks. Each remote injects its own stylesheet once, with
+class names that start with a prefix (`br-` for browse):
+
+```js
+if (!document.getElementById('browse-mfe-styles')) {
+  const el = document.createElement('style');
+  el.id = 'browse-mfe-styles';
+  el.textContent = CSS;
+  document.head.appendChild(el);
+}
+```
+
+The shell defines **design tokens** as CSS variables (`--pm-primary`, `--pm-surface`, ...).
+Remotes use them with a fallback (`var(--pm-surface, #fff)`), so the app looks like one product
+inside the shell and still renders on its own.
+
+### 3.6 Build and deploy each part on its own
+
+One [`frontend/Dockerfile`](frontend/Dockerfile) builds any part; Compose passes the name:
+
+```yaml
+browse-mfe:
+  build: { context: ./frontend, args: { APP: browse-mfe } }
+```
+
+Each part becomes its own nginx container. The gateway routes a path prefix to each one
+([`gateway/nginx.conf`](gateway/nginx.conf)), so the browser sees a single origin and needs no
+CORS:
+
+```nginx
+location /mfe/browse/ { proxy_pass http://browse_mfe/; }
+location /mfe/shelter/ { proxy_pass http://shelter_mfe/; }
+location / { proxy_pass http://shell_mfe; }
+```
+
+Caching makes runtime updates work. Inside each container
+([`frontend/nginx.static.conf`](frontend/nginx.static.conf)):
+
+```nginx
+# The remote entry is the MFE's "contract": never cache it, so a redeployed MFE is picked up immediately.
+location = /assets/remoteEntry.js { add_header Cache-Control "no-cache"; }
+# Hashed bundles can be cached forever.
+location /assets/ { add_header Cache-Control "public, max-age=31536000, immutable"; }
+```
+
+`remoteEntry.js` keeps the same name in every release, so the browser must revalidate it. The
+chunks it points to have content hashes in their names, so they can be cached forever. A new
+deploy changes `remoteEntry.js`, which points to new hashed chunks.
+
+### 3.7 Develop a remote in isolation
+
+Each remote also has a standalone entry ([`browse-mfe/src/main.jsx`](frontend/browse-mfe/src/main.jsx))
+that renders `App` with a simple `api` and `user={null}`. A team can work on its part without
+running the shell:
 
 ```bash
 cd frontend/browse-mfe && npm install && npm run dev   # http://localhost:5001/mfe/browse/
 ```
 
-The standalone dev server proxies `/api` to the gateway.
+The dev server proxies `/api` to the running gateway, so the remote works against the real backend.
 
-## Tech stack
+## 4. Try it
 
-Node.js 20 · Express · kafkajs · amqplib · node-redis · ws · PostgreSQL 16 · Redis 7 · RabbitMQ 3.13 ·
-Kafka 3.8 (KRaft) · nginx 1.28 · AWS Lambda Node.js 20 base image + sharp · React 18 · Vite 5 ·
-@originjs/vite-plugin-federation · Docker Compose
+```bash
+docker compose up -d --build
+```
+
+Open http://localhost:8080 and the browser DevTools **Network** tab. Opening the page loads
+`/mfe/browse/assets/remoteEntry.js`. Log in as staff (`staff@shelter.cat` / `whiskers123`): only
+then are the `/mfe/shelter/...` files downloaded.
+
+**Failure isolation.** Stop one micro frontend and reload the shelter dashboard:
+
+```bash
+docker compose stop shelter-mfe
+```
+
+The dashboard shows "This section is currently unavailable. The shelter-mfe micro frontend could
+not be loaded." Navigation, login, the notification bell and **Find a cat** still work. Start it
+again and click **Try again**:
+
+```bash
+docker compose start shelter-mfe
+```
+
+**Independent deployment.** Change a heading in `frontend/browse-mfe/src/App.jsx`, then rebuild only
+that container:
+
+```bash
+docker compose up -d --build browse-mfe
+```
+
+Reload the page. The new heading appears, but the shell image was not rebuilt or restarted.
+
+## 5. Limits and next steps
+
+- **Shared dependency versions.** Every part must use compatible React versions. Here they are all
+  pinned to `18.3.1`. Upgrading React means a coordinated change; that is the price of sharing.
+- **No type checking across the contract.** If a remote renames a prop or an event, nothing fails
+  at build time. Document the contract and test it, for example with a browser test that loads the composed app.
+- **Runtime URLs are fixed at build time.** The remote URLs are in the shell's Vite config. For
+  per-environment URLs or canary releases, load a small manifest at startup and register the
+  remotes dynamically.
+- **Too many remotes hurt performance.** Each one adds requests. Split by business feature, not
+  by component.
+
+## 6. Summary
+
+Module Federation lets the browser assemble one page from separately built and deployed apps. A
+remote exposes a module through `remoteEntry.js`. The host imports it at runtime with
+`lazy(() => import('browse/App'))`, and React is shared so it loads once. To stay independent and
+resilient, wrap every remote in an error boundary, keep the contract small (props down, DOM events
+up), prefix styles, and never cache `remoteEntry.js`. Each part then ships in its own container,
+and the frontend becomes as independently deployable as the microservices behind it.
